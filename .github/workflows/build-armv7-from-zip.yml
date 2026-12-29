@@ -1,3 +1,4 @@
+
 name: Build Android APK (ARMv7)
 
 on:
@@ -9,186 +10,334 @@ on:
 
 permissions:
   contents: read
+  actions: write
+
+concurrency:
+  group: armv7-apk-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: Build APK for Android 10 (32-bit ARM)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    name: Build ARMv7 Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      ANDROID_ARMV7_BUILD: "true"
+      JAVA_VERSION: "17"
+      NODE_VERSION: "22.21.0"
+      NDK_VERSION: "27.3.13750724"
+      CMAKE_VERSION: "3.22.1"
 
     steps:
       # 1. Checkout repository
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Check source ZIP
-      - name: Check source ZIP
+      # 2. Check source.zip
+      - name: Check Source ZIP
         shell: bash
         run: |
+          set -e
+
           if [ ! -f source.zip ]; then
-            echo "ERROR: source.zip not found in repository root."
+            echo "::error::source.zip not found in repository root"
             exit 1
           fi
 
           echo "Source ZIP found."
           ls -lh source.zip
 
-      # 3. Extract source ZIP
-      - name: Extract source ZIP
-        id: extract
+      # 3. Extract source
+      - name: Extract Android Project
         shell: bash
         run: |
+          set -e
+
           mkdir -p _source
           unzip -q source.zip -d _source
 
-          PROJECT_DIR=$(find _source \
-            -type f \
-            -name package.json \
+          PROJECT_PATH=$(find "$GITHUB_WORKSPACE/_source" \
+            -type f -name package.json \
             -not -path "*/node_modules/*" \
-            -printf '%h\n' | head -n 1)
+            -not -path "*/.git/*" \
+            -print -quit)
 
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: package.json not found."
+          if [ -z "$PROJECT_PATH" ]; then
+            echo "::error::package.json not found in source.zip"
             exit 1
           fi
 
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          PROJECT_DIR=$(dirname "$PROJECT_PATH")
+
+          if [ ! -f "$PROJECT_DIR/android/gradlew" ]; then
+            echo "::error::android/gradlew not found"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
           echo "Project directory: $PROJECT_DIR"
 
-      # 4. Java setup
+      # 4. Setup Java
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
-      # 5. Node.js setup
+      # 5. Setup Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22.21.0"
 
-      # 6. Yarn setup
+      # 6. Setup Yarn
       - name: Setup Yarn
+        shell: bash
         run: |
+          set -e
           npm install --global yarn@1.22.22
+          node --version
           yarn --version
+          java -version
 
-      # 7. Android SDK setup
+      # 7. Setup Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      # 8. Install Android SDK components
-      - name: Install Android SDK components
+      # 8. Install Android build tools
+      - name: Install Android NDK and CMake
         shell: bash
         run: |
-          yes | sdkmanager --licenses || true
+          set -e
 
-          sdkmanager --install \
+          yes | sdkmanager --licenses >/dev/null || true
+
+          sdkmanager \
             "platform-tools" \
             "ndk;27.3.13750724" \
             "cmake;3.22.1"
 
-          echo "Installed SDK packages:"
-          sdkmanager --list_installed
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
 
-      # 9. Fix shell script permissions
-      - name: Fix script permissions
-        working-directory: ${{ steps.extract.outputs.project_dir }}
+      # 9. Check project files
+      - name: Inspect Android Project
+        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
+          set -e
+
+          echo "Project files:"
+          ls -la
+
+          echo "Android files:"
+          ls -la android
+
+          echo "Gradle wrapper:"
+          ls -la android/gradlew
+
+          echo "App Gradle file:"
+          ls -la android/app/build.gradle*
+
+      # 10. Fix script permissions
+      - name: Fix Script Permissions
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -e
+
           find . -type f -name "*.sh" \
             -not -path "./node_modules/*" \
             -exec chmod +x {} \;
 
-          if [ -f android/gradlew ]; then
-            chmod +x android/gradlew
-          fi
+          chmod +x android/gradlew
 
-      # 10. Install dependencies without lifecycle scripts
-      - name: Install dependencies
-        working-directory: ${{ steps.extract.outputs.project_dir }}
-        run: |
-          yarn install --frozen-lockfile --ignore-scripts
-
-      # 11. Run postinstall and capture complete error
-      - name: Run postinstall with full error log
-        working-directory: ${{ steps.extract.outputs.project_dir }}
+      # 11. Install dependencies
+      - name: Install Dependencies
+        id: install_dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set +e
 
-          yarn run postinstall 2>&1 | tee postinstall-error.log
+          yarn install --frozen-lockfile --ignore-scripts \
+            2>&1 | tee "$GITHUB_WORKSPACE/install.log"
 
           STATUS=${PIPESTATUS[0]}
 
-          echo "POSTINSTALL_EXIT_CODE=$STATUS"
+          echo "Install exit code: $STATUS" \
+            | tee -a "$GITHUB_WORKSPACE/install.log"
 
           exit "$STATUS"
 
-      # 12. Verify Android project
-      - name: Verify Android project
-        working-directory: ${{ steps.extract.outputs.project_dir }}
+      # 12. Run postinstall
+      - name: Run Postinstall and Patch Package
+        id: postinstall
+        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
-          if [ ! -f android/gradlew ]; then
-            echo "ERROR: android/gradlew not found."
+          set +e
+
+          yarn run postinstall \
+            2>&1 | tee "$GITHUB_WORKSPACE/postinstall-error.log"
+
+          STATUS=${PIPESTATUS[0]}
+
+          echo "Postinstall exit code: $STATUS" \
+            | tee -a "$GITHUB_WORKSPACE/postinstall-error.log"
+
+          exit "$STATUS"
+
+      # 13. Verify patch
+      - name: Verify Patch Application
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -e
+
+          echo "Checking llama.rn installation..."
+
+          if [ ! -d node_modules/llama.rn ]; then
+            echo "::error::llama.rn package not found"
             exit 1
           fi
 
-          if [ ! -f android/app/build.gradle ] && \
-             [ ! -f android/app/build.gradle.kts ]; then
-            echo "ERROR: Android app Gradle file not found."
-            exit 1
-          fi
+          echo "llama.rn installed successfully."
 
-      # 13. Build ARMv7 release APK
+          echo "Checking patch files..."
+          ls -la patches/ || true
+
+      # 14. Build APK with full logs
       - name: Build ARMv7 Release APK
-        working-directory: ${{ steps.extract.outputs.project_dir }}
+        id: build_apk
+        working-directory: ${{ env.PROJECT_DIR }}/android
         shell: bash
         run: |
-          cd android
+          set +e
 
-          ./gradlew \
-            :app:assembleProdRelease \
-            --no-daemon \
-            --stacktrace \
+          echo "Starting ARMv7 APK build..."
+
+          ./gradlew :app:assembleProdRelease \
             -PreactNativeArchitectures=armeabi-v7a \
             -PrnllamaBuildFromSource=true \
-            -PrnllamaVariants=generic
+            -PrnllamaVariants=generic \
+            --no-daemon \
+            --stacktrace \
+            --info \
+            --warning-mode all \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      # 14. Find generated APK
-      - name: Find generated APK
+          STATUS=${PIPESTATUS[0]}
+
+          echo "Gradle build exit code: $STATUS" \
+            | tee -a "$GITHUB_WORKSPACE/build.log"
+
+          exit "$STATUS"
+
+      # 15. Find generated APK
+      - name: Locate APK
         if: success()
-        working-directory: ${{ steps.extract.outputs.project_dir }}
+        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
-          echo "Searching for APK files..."
+          set -e
+
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
 
           find android/app/build/outputs/apk \
-            -type f \
-            -name "*.apk" \
-            -print
+            -type f -name "*.apk" \
+            -exec cp {} "$GITHUB_WORKSPACE/apk-output/" \;
 
-      # 15. Upload APK
-      - name: Upload APK artifact
+          if [ -z "$(ls -A "$GITHUB_WORKSPACE/apk-output")" ]; then
+            echo "::error::No APK file found"
+            exit 1
+          fi
+
+          echo "Generated APK:"
+          ls -lh "$GITHUB_WORKSPACE/apk-output"
+
+      # 16. Upload APK
+      - name: Upload APK Artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: PocketPal-Android-ARMv7
-          path: |
-            ${{ steps.extract.outputs.project_dir }}/android/app/build/outputs/apk/prod/release/*.apk
+          name: ARMv7-Android-APK
+          path: apk-output/*.apk
           if-no-files-found: error
           retention-days: 14
+          compression-level: 0
 
-      # 16. Upload postinstall log if build fails
-      - name: Upload diagnostic logs
-        if: failure()
+      # 17. Collect diagnostics
+      - name: Collect Build Diagnostics
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
+
+          for file in \
+            install.log \
+            postinstall-error.log \
+            build.log
+          do
+            if [ -f "$GITHUB_WORKSPACE/$file" ]; then
+              cp "$GITHUB_WORKSPACE/$file" \
+                "$GITHUB_WORKSPACE/diagnostics/"
+            fi
+          done
+
+          if [ -n "${PROJECT_DIR:-}" ] && [ -d "$PROJECT_DIR/android" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/diagnostics/gradle-logs"
+
+            find "$PROJECT_DIR/android" \
+              -type f \
+              \( -name "*.log" -o -name "hs_err_pid*.log" \) \
+              -not -path "*/build/intermediates/*" \
+              -exec cp --parents {} \
+                "$GITHUB_WORKSPACE/diagnostics/gradle-logs/" \; \
+              || true
+          fi
+
+          {
+            echo "Workflow: $GITHUB_WORKFLOW"
+            echo "Run ID: $GITHUB_RUN_ID"
+            echo "Commit: $GITHUB_SHA"
+            echo "Runner: $RUNNER_OS"
+            echo "Java:"
+            java -version 2>&1
+            echo "Node:"
+            node --version
+            echo "Yarn:"
+            yarn --version
+            echo "Android SDK:"
+            echo "$ANDROID_HOME"
+          } > "$GITHUB_WORKSPACE/diagnostics/environment.txt" 2>&1
+
+          echo "Diagnostics collected."
+
+      # 18. Upload logs even if build fails
+      - name: Upload Build Logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ARMv7-Build-Diagnostic-Logs
-          path: |
-            ${{ steps.extract.outputs.project_dir }}/postinstall-error.log
-            ${{ steps.extract.outputs.project_dir }}/android/**/*.log
-          if-no-files-found: ignore
-          retention-days: 7
+          name: APK-Build-Diagnostics
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 6
+
+      # 19. Final status
+      - name: Build Summary
+        if: always()
+        shell: bash
+        run: |
+          echo "================================"
+          echo "       APK BUILD SUMMARY"
+          echo "================================"
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "Run ID: $GITHUB_RUN_ID"
+          echo "================================"

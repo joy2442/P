@@ -111,22 +111,23 @@ jobs:
       # ----------------------------------------
       # 7. Setup Android SDK
       # ----------------------------------------
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+ 
+- name: Set up Android SDK
+  uses: android-actions/setup-android@v4
+  with:
+    packages: ''
 
-      - name: Install Android SDK components
-        shell: bash
-        run: |
-          set -e
+- name: Install Android SDK and NDK packages
+  shell: bash
+  run: |
+    set -euo pipefail
+    yes | sdkmanager --licenses >/dev/null
+    sdkmanager \
+      "platforms;android-37.0" \
+      "build-tools;37.0.0" \
+      "ndk;27.3.13750724" \
+      "cmake;3.22.1"
 
-          sdkmanager --licenses || true
-
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-37" \
-            "build-tools;37.0.0" \
-            "ndk;27.3.13750724" \
-            "cmake;3.22.1"
 
       # ----------------------------------------
       # 8. Prepare project

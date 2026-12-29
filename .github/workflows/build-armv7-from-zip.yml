@@ -63,6 +63,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Fix all shell script permissions
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          find . -type f -name "*.sh" -exec chmod +x {} +
+          chmod +x android/gradlew
+          echo "All shell scripts are now executable."
+
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:

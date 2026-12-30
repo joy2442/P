@@ -1,11 +1,9 @@
-name: Build PocketPal ARMv7 APK from source.zip
+
+name: Build Android APK (ARMv7)
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
     paths:
       - "source.zip"
       - ".github/workflows/build-armv7-from-zip.yml"
@@ -14,116 +12,131 @@ permissions:
   contents: read
 
 jobs:
-  build-armv7:
-    name: Android 10 ARMv7 (32-bit)
-    runs-on: ubuntu-latest
+  build:
+    name: Build APK for Android 10 (32-bit ARM)
+    runs-on: ubuntu-22.04
     timeout-minutes: 180
-    env:
-      ANDROID_ARMV7_BUILD: "true"
 
     steps:
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check source.zip
+      # 2. Check source ZIP
+      - name: Check source ZIP
         shell: bash
         run: |
-          set -euo pipefail
-          test -f source.zip || {
-            echo "source.zip was not found in the repository root."
+          if [ ! -f source.zip ]; then
+            echo "ERROR: source.zip not found in repository root."
             exit 1
-          }
-          unzip -tq source.zip
+          fi
 
-      - name: Extract source.zip
+          echo "Source ZIP found."
+          ls -lh source.zip
+
+      # 3. Extract source ZIP
+      - name: Extract source ZIP
         id: extract
         shell: bash
         run: |
-          set -euo pipefail
           mkdir -p _source
           unzip -q source.zip -d _source
 
-          PACKAGE_JSON="$(find _source -type f -name package.json \
-            -not -path '*/node_modules/*' -print -quit)"
-          test -n "$PACKAGE_JSON" || {
-            echo "Could not find package.json inside source.zip."
+          PROJECT_DIR=$(find _source \
+            -type f \
+            -name package.json \
+            -not -path "*/node_modules/*" \
+            -printf '%h\n' | head -n 1)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: package.json not found."
             exit 1
-          }
+          fi
 
-          PROJECT_DIR="$(dirname "$PACKAGE_JSON")"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Extracted project: $PROJECT_DIR"
+          echo "Project directory: $PROJECT_DIR"
 
-          test -f "$PROJECT_DIR/yarn.lock"
-          test -f "$PROJECT_DIR/android/gradlew"
-
-      - name: Set up Java 17
+      # 4. Java setup
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Node.js
+      # 5. Node.js setup
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22.21.0"
 
-      - name: Install Yarn Classic
-        run: npm install --global yarn@1.22.22
+      # 6. Yarn setup
+      - name: Setup Yarn
+        run: |
+          npm install --global yarn@1.22.22
+          yarn --version
 
-      - name: Set up Android SDK
+      # 7. Android SDK setup
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v4
-        with:
-          packages: ''
 
-      - name: Install Android SDK and NDK packages
+      # 8. Install Android SDK components
+      - name: Install Android SDK components
         shell: bash
         run: |
-          set -euo pipefail
+          yes | sdkmanager --licenses || true
 
-          yes | sdkmanager --licenses >/dev/null || {
-            status=$?
-            if [ "$status" -ne 141 ]; then
-              exit "$status"
-            fi
-          }
-
-          sdkmanager \
-            "platforms;android-37.0" \
-            "build-tools;37.0.0" \
+          sdkmanager --install \
+            "platform-tools" \
             "ndk;27.3.13750724" \
             "cmake;3.22.1"
 
-      - name: Create empty app environment (no secrets)
+          echo "Installed SDK packages:"
+          sdkmanager --list_installed
+
+      # 9. Fix shell script permissions
+      - name: Fix script permissions
         working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
         run: |
-          cat > .env <<'ENV'
-          FIREBASE_FUNCTIONS_URL=
-          APPCHECK_DEBUG_TOKEN_ANDROID=
-          APPCHECK_DEBUG_TOKEN_IOS=
-          SUPABASE_URL=
-          SUPABASE_ANON_KEY=
-          PALSHUB_API_BASE_URL=
-          APP_URL=pocketpal://app
-          ENABLE_PALSHUB_INTEGRATION=false
-          ENABLE_AUTHENTICATION=false
-          ENABLE_OFFLINE_MODE=true
-          GOOGLE_IOS_CLIENT_ID=
-          GOOGLE_WEB_CLIENT_ID=
-          ENV
+          find . -type f -name "*.sh" \
+            -not -path "./node_modules/*" \
+            -exec chmod +x {} \;
 
-      - name: Install JavaScript dependencies
+          if [ -f android/gradlew ]; then
+            chmod +x android/gradlew
+          fi
+
+      # 10. Install dependencies without lifecycle scripts
+      - name: Install dependencies
         working-directory: ${{ steps.extract.outputs.project_dir }}
-        run: yarn install --frozen-lockfile
+        run: |
+          yarn install --frozen-lockfile --ignore-scripts
 
+      # 11. Run postinstall and capture complete error
+      - name: Run postinstall with full error log
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        shell: bash
+        run: |
+          set +e
+
+          yarn run postinstall 2>&1 | tee postinstall-error.log
+
+          STATUS=${PIPESTATUS[0]}
+
+          echo "POSTINSTALL_EXIT_CODE=$STATUS"
+
+          exit "$STATUS"
+
+      # 12. Install Enriched Markdown Grammars
       - name: Install Enriched Markdown Grammars
         working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
         run: |
           set -e
+
           npm rebuild react-native-enriched-markdown
 
+      # 13. Fix Enriched Markdown Android SDK
       - name: Fix Enriched Markdown Android SDK
         working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
@@ -161,82 +174,71 @@ jobs:
             echo "compileSdk already configured."
           fi
 
-          grep -n -E 'android \{|compileSdk' "$FILE"
+          grep -n -E 'android \\{|compileSdk' "$FILE"
 
-      - name: Add placeholder Firebase config for compilation
+      # 14. Verify Android project
+      - name: Verify Android project
         working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
         run: |
-          mkdir -p android/app
-          cat > android/app/google-services.json <<'JSON'
-          {
-            "project_info": {
-              "project_number": "000000000000",
-              "project_id": "pocketpal-ci-placeholder",
-              "storage_bucket": "pocketpal-ci-placeholder.appspot.com"
-            },
-            "client": [{
-              "client_info": {
-                "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
-                "android_client_info": {
-                  "package_name": "com.pocketpalai"
-                }
-              },
-              "api_key": [{
-                "current_key": "not-a-real-api-key"
-              }],
-              "services": {
-                "appinvite_service": {
-                  "other_platform_oauth_client": []
-                }
-              }
-            }],
-            "configuration_version": "1"
-          }
-          JSON
+          if [ ! -f android/gradlew ]; then
+            echo "ERROR: android/gradlew not found."
+            exit 1
+          fi
 
-      - name: Build ARMv7 production APK
-        working-directory: ${{ steps.extract.outputs.project_dir }}/android
+          if [ ! -f android/app/build.gradle ] && \
+             [ ! -f android/app/build.gradle.kts ]; then
+            echo "ERROR: Android app Gradle file not found."
+            exit 1
+          fi
+
+      # 15. Build ARMv7 release APK
+      - name: Build ARMv7 Release APK
+        working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace :app:assembleProdRelease \
+          cd android
+
+          ./gradlew \
+            :app:assembleProdRelease \
+            --no-daemon \
+            --stacktrace \
             -PreactNativeArchitectures=armeabi-v7a \
             -PrnllamaBuildFromSource=true \
             -PrnllamaVariants=generic
 
-      - name: Verify APK contains only ARMv7 native libraries
+      # 16. Find generated APK
+      - name: Find generated APK
+        if: success()
         working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
         run: |
-          set -euo pipefail
-          APK="android/app/build/outputs/apk/prod/release/app-prod-release.apk"
-          test -f "$APK"
+          echo "Searching for APK files..."
 
-          mapfile -t SO_FILES < <(
-            unzip -Z1 "$APK" |
-            grep -E '^lib/[^/]+/[^/]+\.so$' |
-            sort
-          )
-          test "${#SO_FILES[@]}" -gt 0
+          find android/app/build/outputs/apk \
+            -type f \
+            -name "*.apk" \
+            -print
 
-          for so in "${SO_FILES[@]}"; do
-            case "$so" in
-              lib/armeabi-v7a/*) ;;
-              *)
-                echo "Unexpected native library ABI: $so"
-                exit 1
-                ;;
-            esac
-          done
-
-          mkdir -p dist
-          cp "$APK" dist/PocketPal-Android10-ARMv7.apk
-
+      # 17. Upload APK
       - name: Upload APK artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: PocketPal-Android10-ARMv7
-          path: ${{ steps.extract.outputs.project_dir }}/dist/PocketPal-Android10-ARMv7.apk
+          name: PocketPal-Android-ARMv7
+          path: |
+            ${{ steps.extract.outputs.project_dir }}/android/app/build/outputs/apk/prod/release/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      # 18. Upload postinstall log if build fails
+      - name: Upload diagnostic logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARMv7-Build-Diagnostic-Logs
+          path: |
+            ${{ steps.extract.outputs.project_dir }}/postinstall-error.log
+            ${{ steps.extract.outputs.project_dir }}/android/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7

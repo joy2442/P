@@ -176,6 +176,53 @@ jobs:
 
           grep -n -E 'android \\{|compileSdk' "$FILE"
 
+
+      # Set Android Target SDK 35
+      - name: Set Android Target SDK 35
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -e
+
+          FILE="android/app/build.gradle"
+
+          if [ ! -f "$FILE" ]; then
+            echo "::error::App build.gradle not found."
+            exit 1
+          fi
+
+          python3 - "$FILE" <<'PY'
+          import sys
+          import re
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          content = path.read_text()
+
+          content, count = re.subn(
+              r'\btargetSdkVersion\s+\d+',
+              'targetSdkVersion 35',
+              content
+          )
+
+          if count == 0:
+              content, count = re.subn(
+                  r'\btargetSdk\s+\d+',
+                  'targetSdk 35',
+                  content
+              )
+
+          if count == 0:
+              raise SystemExit("ERROR: targetSdk configuration not found.")
+
+          path.write_text(content)
+
+          print("Target SDK successfully set to 35.")
+          PY
+
+          grep -n -E 'targetSdkVersion|targetSdk' "$FILE"
+
+
       # 14. Disable Google Services Plugin
       - name: Disable Google Services Plugin
         working-directory: ${{ steps.extract.outputs.project_dir }}

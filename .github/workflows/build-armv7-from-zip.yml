@@ -176,7 +176,48 @@ jobs:
 
           grep -n -E 'android \\{|compileSdk' "$FILE"
 
-      # 14. Verify Android project
+      # 14. Disable Google Services Plugin
+      - name: Disable Google Services Plugin
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -e
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          files = [
+              Path("android/app/build.gradle"),
+              Path("android/build.gradle"),
+          ]
+
+          for path in files:
+              if not path.exists():
+                  continue
+
+              content = path.read_text()
+
+              content = re.sub(
+                  r"(?m)^(\s*)apply\s+plugin:\s*['\"]com\.google\.gms\.google-services['\"]\s*$",
+                  r"\1// Google Services disabled: no google-services.json",
+                  content
+              )
+
+              content = re.sub(
+                  r"(?m)^(\s*)id\s+['\"]com\.google\.gms\.google-services['\"]\s*$",
+                  r"\1// Google Services disabled: no google-services.json",
+                  content
+              )
+
+              path.write_text(content)
+              print(f"Checked: {path}")
+
+          PY
+
+          echo "Google Services plugin configuration checked."
+
+      # 15. Verify Android project
       - name: Verify Android project
         working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
@@ -192,22 +233,27 @@ jobs:
             exit 1
           fi
 
-      # 15. Build ARMv7 release APK
+      # 16. Build ARMv7 release APK with complete log
       - name: Build ARMv7 Release APK
         working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
         run: |
+          set -o pipefail
+
           cd android
 
           ./gradlew \
             :app:assembleProdRelease \
             --no-daemon \
             --stacktrace \
+            --info \
+            --warning-mode all \
             -PreactNativeArchitectures=armeabi-v7a \
             -PrnllamaBuildFromSource=true \
-            -PrnllamaVariants=generic
+            -PrnllamaVariants=generic \
+            2>&1 | tee apk-build.log
 
-      # 16. Find generated APK
+      # 17. Find generated APK
       - name: Find generated APK
         if: success()
         working-directory: ${{ steps.extract.outputs.project_dir }}
@@ -220,7 +266,7 @@ jobs:
             -name "*.apk" \
             -print
 
-      # 17. Upload APK
+      # 18. Upload APK artifact
       - name: Upload APK artifact
         if: success()
         uses: actions/upload-artifact@v4
@@ -231,7 +277,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 18. Upload postinstall log if build fails
+      # 19. Upload diagnostic logs if build fails
       - name: Upload diagnostic logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -239,6 +285,7 @@ jobs:
           name: ARMv7-Build-Diagnostic-Logs
           path: |
             ${{ steps.extract.outputs.project_dir }}/postinstall-error.log
+            ${{ steps.extract.outputs.project_dir }}/android/apk-build.log
             ${{ steps.extract.outputs.project_dir }}/android/**/*.log
           if-no-files-found: ignore
           retention-days: 7
